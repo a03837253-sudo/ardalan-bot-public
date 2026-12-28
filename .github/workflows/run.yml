@@ -70,17 +70,17 @@ jobs:
           PIDS=""
 
           if [ -n "$SECRET_VX_SELF" ]; then
-            SESSION=vx_self python -u main.py > bot_vx_self.log 2>&1 &
+            SESSION=vx_self_session python -u main.py > bot_vx_self.log 2>&1 &
             PIDS="$PIDS $!"
           fi
 
           if [ -n "$SECRET_ACC2" ]; then
-            SESSION=acc2 python -u main.py > bot_acc2.log 2>&1 &
+            SESSION=acc2_session python -u main.py > bot_acc2.log 2>&1 &
             PIDS="$PIDS $!"
           fi
 
           if [ -n "$SECRET_ACC3" ]; then
-            SESSION=acc3 python -u main.py > bot_acc3.log 2>&1 &
+            SESSION=acc3_session python -u main.py > bot_acc3.log 2>&1 &
             PIDS="$PIDS $!"
           fi
 
@@ -111,22 +111,4 @@ jobs:
       - name: Show bot logs
         if: always()
         run: |
-          cd "$MAIN_DIR" || exit 0
-          for f in bot_*.log; do
-            if [ -f "$f" ]; then
-              echo "===== $f ====="
-              tail -n 100 "$f"
-            fi
-          done
-
-      - name: Keep repository active
-        if: always()
-        run: |
-          cd "$GITHUB_WORKSPACE"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
-          git add .last_run .heartbeat
-          git commit -m "chore: keep repository active [skip ci]" || echo "No changes to commit"
-          git push || true
+          cd "$MAIN_DIR" || exit
