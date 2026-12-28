@@ -36,6 +36,8 @@ jobs:
           SECRET_ACC3: ${{ secrets.SESSION_ACC3 }}
         run: |
           set -e
+          set -o pipefail
+
           unzip -o ArdalanBot_CLEAN.zip -d repo_extract
 
           MAIN_PY=$(find repo_extract -name main.py -type f | head -n 1)
