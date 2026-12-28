@@ -48,14 +48,16 @@ jobs:
 
           MAIN_DIR=$(dirname "$MAIN_PY")
           echo "MAIN_DIR=$MAIN_DIR" >> $GITHUB_ENV
-          cd "$MAIN_DIR"
 
+          # Restore state files BEFORE changing directory
           for f in "$GITHUB_WORKSPACE"/state_*.json; do
             if [ -f "$f" ]; then
               cp -f "$f" "$MAIN_DIR/"
               echo "Restored state: $(basename "$f")"
             fi
           done
+
+          cd "$MAIN_DIR"
 
           restore_session() {
             local b64="$1"
