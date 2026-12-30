@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: ardalan-bot-run
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -22,9 +22,6 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Wait for previous cancelled run to save state
-        run: sleep 25
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -97,6 +94,11 @@ jobs:
               fi
             fi
 
+            if [ "$restored_session" -eq 0 ] && [ -f "$GITHUB_WORKSPACE/state_${sess_name}.json" ]; then
+              cp -f "$GITHUB_WORKSPACE/state_${sess_name}.json" "$work_dir/"
+              echo "Migrated root state_${sess_name}.json into $sess_name"
+            fi
+
             if [ "$restored_session" -eq 0 ]; then
               printf '%s' "$b64" | tr -d ' \t\r\n' | base64 -d | gunzip > "$work_dir/$out_file"
               if [ ! -s "$work_dir/$out_file" ]; then
@@ -139,15 +141,15 @@ jobs:
           fi
 
           cleanup() {
-            echo "Stopping bot processes gracefully..."
+            echo "Stopping bot processes gracefully (allowing disconnect)..."
             for pid in "${PIDS[@]}"; do
               kill -INT "$pid" 2>/dev/null || true
             done
-            sleep 5
+            sleep 15
             for pid in "${PIDS[@]}"; do
               kill -TERM "$pid" 2>/dev/null || true
             done
-            sleep 3
+            sleep 5
             for pid in "${PIDS[@]}"; do
               kill -9 "$pid" 2>/dev/null || true
             done
@@ -187,7 +189,7 @@ jobs:
         run: |
           set -e
           cd "$GITHUB_WORKSPACE"
-          sleep 3
+          sleep 5
 
           if [ -n "$BACKUP_PASS" ]; then
             rm -rf backup_stage
