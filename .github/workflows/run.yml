@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ardalan-bot-run-v5
-  cancel-in-progress: false
+  group: ardalan-bot-run-v6
+  cancel-in-progress: true
 
 permissions:
   contents: write
