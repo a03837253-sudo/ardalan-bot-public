@@ -123,6 +123,61 @@ jobs:
             exit 1
           fi
 
+      - name: Patch state files to force persistent forwarding
+        run: |
+          python3 << 'PYEOF'
+          import json, glob, os
+
+          patched = 0
+          for f in sorted(glob.glob("work_*/state_*.json")):
+              try:
+                  with open(f, 'r', encoding='utf-8') as fh:
+                      data = json.load(fh)
+
+                  has_config = False
+                  for key in ['forward_interval', 'forward_sent', 'forward_target',
+                              'forward_chat_id', 'forward_dest']:
+                      if key in data and data[key] is not None:
+                          has_config = True
+                          break
+
+                  if has_config:
+                      old = data.get('forward_running', 'missing')
+                      data['forward_running'] = True
+                      with open(f, 'w', encoding='utf-8') as fh:
+                          json.dump(data, fh, ensure_ascii=False)
+                      print(f"Patched {os.path.basename(f)}: forward_running={old} -> True")
+                      patched += 1
+                  else:
+                      print(f"Skipped {os.path.basename(f)}: no forwarding config")
+              except Exception as e:
+                  print(f"Error in {f}: {e}")
+
+          print(f"Total patched: {patched}")
+          PYEOF
+
+      - name: Show state diagnostic
+        run: |
+          python3 << 'PYEOF'
+          import json, glob, os
+
+          keys_of_interest = [
+              'forward_interval', 'forward_running', 'forward_sent',
+              'picked_forward_msg', 'afi_enabled', 'afi_interval',
+              'afi_running', 'forward_target', 'forward_dest'
+          ]
+
+          for f in sorted(glob.glob("work_*/state_*.json")):
+              try:
+                  with open(f, 'r', encoding='utf-8') as fh:
+                      data = json.load(fh)
+                  out = {k: data.get(k) for k in keys_of_interest if k in data}
+                  print(f"=== {os.path.basename(f)} ===")
+                  print(json.dumps(out, ensure_ascii=False))
+              except Exception as e:
+                  print(f"Error reading {f}: {e}")
+          PYEOF
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -214,10 +269,6 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
 
-          # ==========================================
-          # TEST MODE: 90 iterations * 10s = 15 minutes
-          # For production, change 90 back to 2040 (5h 40m)
-          # ==========================================
           for i in $(seq 1 90); do
             alive=0
             for pid in "${PIDS[@]}"; do
