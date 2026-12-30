@@ -2,15 +2,9 @@ name: Run ArdalanBot Multi-Account
 
 on:
   workflow_dispatch:
-    inputs:
-      reset_sessions:
-        description: 'Ignore saved sessions and restore from Secrets'
-        required: false
-        default: false
-        type: boolean
 
 concurrency:
-  group: ardalan-bot-run
+  group: ardalan-bot-run-v5
   cancel-in-progress: true
 
 permissions:
@@ -22,8 +16,8 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Wait for previous run to finish
-        run: sleep 10
+      - name: Wait for previous cancelled run to die
+        run: sleep 25
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,11 +29,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Extract bot and restore sessions
+      - name: Extract bot and restore latest backup
         env:
           ALL_SECRETS: ${{ toJSON(secrets) }}
           BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
-          RESET_SESSIONS: ${{ github.event.inputs.reset_sessions || 'false' }}
         run: |
           set -e
           set -o pipefail
@@ -57,15 +50,30 @@ jobs:
           echo "WORK_ROOT=$GITHUB_WORKSPACE" >> $GITHUB_ENV
 
           rm -rf backup_extract
-          if [ "$RESET_SESSIONS" != "true" ] && [ -s "$GITHUB_WORKSPACE/bot_backup.enc" ]; then
-            if [ -z "$BACKUP_PASS" ]; then
-              echo "WARNING: BACKUP_PASS secret is missing; cannot decrypt backup. Using Secrets only."
-            else
-              mkdir -p backup_extract
-              openssl enc -d -aes-256-cbc -pbkdf2 -pass pass:"$BACKUP_PASS" \
-                -in "$GITHUB_WORKSPACE/bot_backup.enc" | tar -xzf - -C backup_extract
-              echo "Backup decrypted successfully"
+          mkdir -p backup_extract
+
+          BACKUP_FILE=""
+
+          if git fetch origin state-backup 2>/dev/null; then
+            if git show origin/state-backup:bot_backup.enc > /tmp/restored_from_branch.enc 2>/dev/null; then
+              if [ -s /tmp/restored_from_branch.enc ]; then
+                BACKUP_FILE="/tmp/restored_from_branch.enc"
+                echo "Found latest backup on state-backup branch"
+              fi
             fi
+          fi
+
+          if [ -z "$BACKUP_FILE" ] && [ -s "$GITHUB_WORKSPACE/bot_backup.enc" ]; then
+            BACKUP_FILE="$GITHUB_WORKSPACE/bot_backup.enc"
+            echo "Fallback: using bot_backup.enc from main branch"
+          fi
+
+          if [ -n "$BACKUP_FILE" ] && [ -n "$BACKUP_PASS" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass pass:"$BACKUP_PASS" \
+              -in "$BACKUP_FILE" | tar -xzf - -C backup_extract
+            echo "Backup decrypted successfully"
+          else
+            echo "No backup file or BACKUP_PASS missing; will restore from Secrets"
           fi
 
           : > "$GITHUB_WORKSPACE/sessions.txt"
@@ -85,7 +93,7 @@ jobs:
             cp -a "$BOT_SRC_DIR" "$work_dir"
 
             restored_session=0
-            if [ "$RESET_SESSIONS" != "true" ] && [ -d "backup_extract/$sess_name" ]; then
+            if [ -d "backup_extract/$sess_name" ]; then
               for f in "backup_extract/$sess_name"/*.spluspy "backup_extract/$sess_name"/state_*.json "backup_extract/$sess_name"/*_dump.txt; do
                 if [ -f "$f" ] && [ -s "$f" ]; then
                   cp -f "$f" "$work_dir/"
@@ -123,6 +131,7 @@ jobs:
       - name: Run bot accounts
         env:
           BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PIDS=()
           work_root="$GITHUB_WORKSPACE"
@@ -140,50 +149,47 @@ jobs:
             exit 1
           fi
 
-          # حلقه بکاپ‌گیری خودکار هر ۶۰ ثانیه
+          # ذخیره‌سازی خودکار روی برنچ state-backup هر ۱۵ ثانیه
           auto_backup() {
             while true; do
-              sleep 60
-              if [ -n "$BACKUP_PASS" ] && [ -d "$GITHUB_WORKSPACE" ]; then
-                rm -rf /tmp/backup_stage
-                mkdir -p /tmp/backup_stage
-
-                shopt -s nullglob
-                for wd in "$GITHUB_WORKSPACE"/work_*; do
-                  if [ -d "$wd" ]; then
-                    sess=${wd##*/work_}
-                    mkdir -p "/tmp/backup_stage/$sess"
-                    for f in "$wd"/*.spluspy "$wd"/state_*.json "$wd"/*_dump.txt; do
-                      if [ -f "$f" ] && [ -s "$f" ]; then
-                        cp -f "$f" "/tmp/backup_stage/$sess/" 2>/dev/null || true
-                      fi
-                    done
-                  fi
-                done
-
-                if [ -n "$(ls -A /tmp/backup_stage 2>/dev/null)" ]; then
-                  tar -czf - -C /tmp/backup_stage . | \
-                    openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
-                    -out /tmp/bot_backup.enc.new 2>/dev/null || true
-
-                  if [ -s /tmp/bot_backup.enc.new ]; then
-                    mv -f /tmp/bot_backup.enc.new "$GITHUB_WORKSPACE/bot_backup.enc"
-                    cd "$GITHUB_WORKSPACE"
-                    date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
-                    date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
-                    git config user.name "github-actions[bot]"
-                    git config user.email "github-actions[bot]@users.noreply.github.com"
-                    git add bot_backup.enc .last_run .heartbeat 2>/dev/null || true
-                    if ! git diff --cached --quiet; then
-                      git commit -m "chore: auto-save bot state [skip ci]" 2>/dev/null || true
-                      for attempt in 1 2 3 4 5; do
-                        git push origin HEAD:main 2>/dev/null && break
-                        git pull --rebase --autostash origin main 2>/dev/null || true
-                        sleep 3
-                      done
+              sleep 15
+              if [ -z "$BACKUP_PASS" ]; then
+                continue
+              fi
+              rm -rf /tmp/state_stage /tmp/state_repo /tmp/bot_backup.enc /tmp/state_stage.tar.gz
+              mkdir -p /tmp/state_stage /tmp/state_repo
+              shopt -s nullglob
+              for wd in "$GITHUB_WORKSPACE"/work_*; do
+                if [ -d "$wd" ]; then
+                  sess=${wd##*/work_}
+                  mkdir -p "/tmp/state_stage/$sess"
+                  for f in "$wd"/*.spluspy "$wd"/state_*.json "$wd"/*_dump.txt; do
+                    if [ -f "$f" ] && [ -s "$f" ]; then
+                      cp -f "$f" "/tmp/state_stage/$sess/" 2>/dev/null || true
                     fi
-                  fi
+                  done
                 fi
+              done
+              if [ -n "$(ls -A /tmp/state_stage 2>/dev/null)" ]; then
+                tar -czf /tmp/state_stage.tar.gz -C /tmp/state_stage . 2>/dev/null || true
+                if [ -s /tmp/state_stage.tar.gz ]; then
+                  openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
+                    -in /tmp/state_stage.tar.gz -out /tmp/bot_backup.enc 2>/dev/null || true
+                fi
+              fi
+              if [ -s /tmp/bot_backup.enc ]; then
+                cd /tmp/state_repo
+                git init -q
+                git config user.name "github-actions[bot]"
+                git config user.email "github-actions[bot]@users.noreply.github.com"
+                git checkout -q -b state-backup
+                cp -f /tmp/bot_backup.enc ./bot_backup.enc
+                git add bot_backup.enc
+                git commit -q -m "state backup $(date -u +%s)" || true
+                git remote remove origin 2>/dev/null || true
+                git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+                git push -q --force origin state-backup 2>/dev/null || true
+                cd "$GITHUB_WORKSPACE"
               fi
             done
           }
@@ -191,16 +197,16 @@ jobs:
           BACKUP_PID=$!
 
           cleanup() {
-            echo "Stopping bots and auto-backup gracefully..."
+            echo "Stopping bots quickly (within GitHub grace period)..."
             kill "$BACKUP_PID" 2>/dev/null || true
             for pid in "${PIDS[@]}"; do
               kill -INT "$pid" 2>/dev/null || true
             done
-            sleep 15
+            sleep 3
             for pid in "${PIDS[@]}"; do
               kill -TERM "$pid" 2>/dev/null || true
             done
-            sleep 5
+            sleep 2
             for pid in "${PIDS[@]}"; do
               kill -9 "$pid" 2>/dev/null || true
             done
@@ -209,7 +215,7 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
 
-          for i in $(seq 1 2040); do
+          for i in $(seq 1 1710); do
             alive=0
             for pid in "${PIDS[@]}"; do
               if kill -0 "$pid" 2>/dev/null; then
@@ -233,70 +239,76 @@ jobs:
             tail -n 150 "$f"
           done
 
-      - name: Keep repository active and final save state
+      - name: Final save and keep repository active
         if: always()
         env:
           BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
           cd "$GITHUB_WORKSPACE"
-          sleep 5
+          sleep 3
 
           if [ -n "$BACKUP_PASS" ]; then
-            rm -rf backup_stage
-            mkdir -p backup_stage
-
+            rm -rf /tmp/final_stage /tmp/final_backup.enc
+            mkdir -p /tmp/final_stage
             shopt -s nullglob
             for wd in "$GITHUB_WORKSPACE"/work_*; do
               if [ -d "$wd" ]; then
                 sess=${wd##*/work_}
-                mkdir -p "backup_stage/$sess"
+                mkdir -p "/tmp/final_stage/$sess"
                 for f in "$wd"/*.spluspy "$wd"/state_*.json "$wd"/*_dump.txt; do
                   if [ -f "$f" ] && [ -s "$f" ]; then
-                    cp -f "$f" "backup_stage/$sess/"
+                    cp -f "$f" "/tmp/final_stage/$sess/"
                   fi
                 done
-                echo "Staged final backup for $sess"
               fi
             done
-
-            if [ -n "$(ls -A backup_stage 2>/dev/null)" ]; then
-              tar -czf - -C backup_stage . | \
-                openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
-                -out "$GITHUB_WORKSPACE/bot_backup.enc"
-              echo "Encrypted backup saved to bot_backup.enc"
+            if [ -n "$(ls -A /tmp/final_stage 2>/dev/null)" ]; then
+              tar -czf /tmp/final_stage.tar.gz -C /tmp/final_stage . 2>/dev/null || true
+              openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
+                -in /tmp/final_stage.tar.gz -out "$GITHUB_WORKSPACE/bot_backup.enc" 2>/dev/null || true
+              echo "Final encrypted backup written"
+              rm -rf /tmp/final_repo
+              mkdir -p /tmp/final_repo
+              cd /tmp/final_repo
+              git init -q
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git checkout -q -b state-backup
+              cp -f "$GITHUB_WORKSPACE/bot_backup.enc" ./bot_backup.enc
+              git add bot_backup.enc
+              git commit -q -m "final state backup $(date -u +%s)" || true
+              git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+              git push -q --force origin state-backup 2>/dev/null || true
             fi
           fi
 
-          rm -rf "$GITHUB_WORKSPACE/repo_extract" "$GITHUB_WORKSPACE/backup_extract" "$GITHUB_WORKSPACE/backup_stage"
+          cd "$GITHUB_WORKSPACE"
+          rm -rf "$GITHUB_WORKSPACE/repo_extract" "$GITHUB_WORKSPACE/backup_extract" 2>/dev/null || true
           rm -rf "$GITHUB_WORKSPACE"/work_* 2>/dev/null || true
           rm -f "$GITHUB_WORKSPACE"/*.spluspy "$GITHUB_WORKSPACE"/*.session 2>/dev/null || true
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
-
           git rm --cached -f state_*.json 2>/dev/null || true
           rm -f state_*.json
 
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
           git add .last_run .heartbeat
           if [ -f bot_backup.enc ]; then
             git add bot_backup.enc
           fi
-
           if git diff --cached --quiet; then
-            echo "No changes to commit"
+            echo "No changes to commit on main"
           else
-            git commit -m "chore: final save of bot state [skip ci]"
+            git commit -m "chore: final save [skip ci]" || true
             for attempt in 1 2 3 4 5; do
-              if git push origin HEAD:main; then
-                echo "Push succeeded"
+              if git push origin HEAD:main 2>/dev/null; then
+                echo "Main push succeeded"
                 break
               else
-                echo "Push failed (attempt $attempt), pulling rebase..."
-                git pull --rebase --autostash origin main || true
+                git pull --rebase --autostash origin main 2>/dev/null || true
                 sleep 3
               fi
             done
