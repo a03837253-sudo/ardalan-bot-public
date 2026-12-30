@@ -11,7 +11,7 @@ on:
 
 concurrency:
   group: ardalan-bot-run
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -23,7 +23,7 @@ jobs:
 
     steps:
       - name: Wait for previous run to finish
-        run: sleep 15
+        run: sleep 10
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -140,7 +140,7 @@ jobs:
             exit 1
           fi
 
-          # Periodic auto-save every 60 seconds
+          # حلقه بکاپ‌گیری خودکار هر ۶۰ ثانیه
           auto_backup() {
             while true; do
               sleep 60
@@ -176,7 +176,7 @@ jobs:
                     git add bot_backup.enc .last_run .heartbeat 2>/dev/null || true
                     if ! git diff --cached --quiet; then
                       git commit -m "chore: auto-save bot state [skip ci]" 2>/dev/null || true
-                      for attempt in 1 2 3; do
+                      for attempt in 1 2 3 4 5; do
                         git push origin HEAD:main 2>/dev/null && break
                         git pull --rebase --autostash origin main 2>/dev/null || true
                         sleep 3
@@ -290,7 +290,7 @@ jobs:
             echo "No changes to commit"
           else
             git commit -m "chore: final save of bot state [skip ci]"
-            for attempt in 1 2 3; do
+            for attempt in 1 2 3 4 5; do
               if git push origin HEAD:main; then
                 echo "Push succeeded"
                 break
