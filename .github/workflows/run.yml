@@ -5,7 +5,7 @@ on:
 
 concurrency:
   group: ardalan-bot-run-v5
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -214,7 +214,11 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
 
-          for i in $(seq 1 2040); do
+          # ==========================================
+          # TEST MODE: 90 iterations * 10s = 15 minutes
+          # For production, change 90 back to 2040 (5h 40m)
+          # ==========================================
+          for i in $(seq 1 90); do
             alive=0
             for pid in "${PIDS[@]}"; do
               if kill -0 "$pid" 2>/dev/null; then
@@ -332,19 +336,25 @@ jobs:
             exit 0
           fi
 
-          echo "Triggering next workflow run..."
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
-            -H "Authorization: Bearer $PAT_TRIGGER" \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/run.yml/dispatches" \
-            -d '{"ref":"main"}')
-          HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
-          echo "HTTP status: $HTTP_CODE"
+          for attempt in 1 2 3; do
+            echo "Triggering next workflow run (attempt $attempt)..."
+            RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
+              -H "Authorization: Bearer $PAT_TRIGGER" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/run.yml/dispatches" \
+              -d '{"ref":"main"}')
+            HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
+            echo "HTTP status: $HTTP_CODE"
 
-          if [ "$HTTP_CODE" != "204" ] && [ "$HTTP_CODE" != "200" ]; then
-            echo "Trigger failed. Response body:"
+            if [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "200" ]; then
+              echo "Next run triggered successfully."
+              exit 0
+            fi
+
+            echo "Trigger failed (attempt $attempt). Body:"
             echo "$RESPONSE" | head -n -1
-          else
-            echo "Next run triggered successfully."
-          fi
+            sleep 10
+          done
+
+          echo "All trigger attempts failed."
