@@ -2,6 +2,12 @@ name: Run ArdalanBot Multi-Account
 
 on:
   workflow_dispatch:
+    inputs:
+      reset_sessions:
+        description: 'Ignore saved sessions and restore from Secrets'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ardalan-bot-run
@@ -17,10 +23,12 @@ jobs:
 
     steps:
       - name: Wait for previous cancelled run to save state
-        run: sleep 10
+        run: sleep 25
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -30,6 +38,8 @@ jobs:
       - name: Extract bot and restore sessions
         env:
           ALL_SECRETS: ${{ toJSON(secrets) }}
+          BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
+          RESET_SESSIONS: ${{ github.event.inputs.reset_sessions || 'false' }}
         run: |
           set -e
           set -o pipefail
@@ -42,17 +52,22 @@ jobs:
             exit 1
           fi
 
-          MAIN_DIR=$(dirname "$MAIN_PY")
-          echo "MAIN_DIR=$MAIN_DIR" >> $GITHUB_ENV
+          BOT_SRC_DIR=$(dirname "$MAIN_PY")
+          echo "BOT_SRC_DIR=$BOT_SRC_DIR" >> $GITHUB_ENV
+          echo "WORK_ROOT=$GITHUB_WORKSPACE" >> $GITHUB_ENV
 
-          for f in "$GITHUB_WORKSPACE"/state_*.json; do
-            if [ -f "$f" ]; then
-              cp -f "$f" "$MAIN_DIR/"
-              echo "Restored state: $(basename "$f")"
+          rm -rf backup_extract
+          if [ "$RESET_SESSIONS" != "true" ] && [ -s "$GITHUB_WORKSPACE/bot_backup.enc" ]; then
+            if [ -z "$BACKUP_PASS" ]; then
+              echo "WARNING: BACKUP_PASS secret is missing; cannot decrypt backup. Using Secrets only."
+            else
+              mkdir -p backup_extract
+              openssl enc -d -aes-256-cbc -pbkdf2 -pass pass:"$BACKUP_PASS" \
+                -in "$GITHUB_WORKSPACE/bot_backup.enc" | tar -xzf - -C backup_extract
+              echo "Backup decrypted successfully"
             fi
-          done
+          fi
 
-          cd "$MAIN_DIR"
           : > "$GITHUB_WORKSPACE/sessions.txt"
 
           for key in $(echo "$ALL_SECRETS" | jq -r 'keys[] | select(startswith("SESSION_"))'); do
@@ -63,19 +78,42 @@ jobs:
 
             base_name=$(echo "${key#SESSION_}" | tr '[:upper:]' '[:lower:]')
             sess_name="${base_name}_session"
+            work_dir="$GITHUB_WORKSPACE/work_${sess_name}"
             out_file="${sess_name}.spluspy"
 
-            printf '%s' "$b64" | tr -d ' \t\r\n' | base64 -d | gunzip > "$out_file"
-            if [ ! -s "$out_file" ]; then
-              echo "ERROR: Restored session $out_file is empty!"
-              exit 1
+            rm -rf "$work_dir"
+            cp -a "$BOT_SRC_DIR" "$work_dir"
+
+            restored_session=0
+            if [ "$RESET_SESSIONS" != "true" ] && [ -d "backup_extract/$sess_name" ]; then
+              for f in "backup_extract/$sess_name"/*.spluspy "backup_extract/$sess_name"/state_*.json "backup_extract/$sess_name"/*_dump.txt; do
+                if [ -f "$f" ] && [ -s "$f" ]; then
+                  cp -f "$f" "$work_dir/"
+                fi
+              done
+              if [ -s "$work_dir/$out_file" ]; then
+                restored_session=1
+                echo "Restored saved session + state for $sess_name"
+              fi
             fi
 
-            echo "Restored $out_file ($(wc -c < "$out_file") bytes)"
+            if [ "$restored_session" -eq 0 ]; then
+              printf '%s' "$b64" | tr -d ' \t\r\n' | base64 -d | gunzip > "$work_dir/$out_file"
+              if [ ! -s "$work_dir/$out_file" ]; then
+                echo "ERROR: Restored session $work_dir/$out_file is empty!"
+                exit 1
+              fi
+              echo "Restored initial session from Secret for $sess_name"
+            fi
+
+            rm -f "$work_dir"/*-journal "$work_dir"/*-wal "$work_dir"/*-shm "$work_dir"/*.session-journal 2>/dev/null || true
             echo "$sess_name" >> "$GITHUB_WORKSPACE/sessions.txt"
           done
 
-          rm -f *-journal *-wal *-shm 2>/dev/null || true
+          if [ ! -s "$GITHUB_WORKSPACE/sessions.txt" ]; then
+            echo "ERROR: No SESSION_* secrets found!"
+            exit 1
+          fi
 
       - name: Install dependencies
         run: |
@@ -84,16 +122,16 @@ jobs:
 
       - name: Run bot accounts
         run: |
-          cd "$MAIN_DIR"
           PIDS=()
+          work_root="$GITHUB_WORKSPACE"
 
           while IFS= read -r sess; do
-            if [ -n "$sess" ] && [ -f "${sess}.spluspy" ]; then
-              SESSION="$sess" python -u main.py > "bot_${sess}.log" 2>&1 &
+            if [ -n "$sess" ] && [ -f "$work_root/work_${sess}/${sess}.spluspy" ]; then
+              (cd "$work_root/work_${sess}" && exec env SESSION="$sess" python -u main.py > "$work_root/bot_${sess}.log" 2>&1) &
               PIDS+=($!)
               echo "Started $sess with PID $!"
             fi
-          done < "$GITHUB_WORKSPACE/sessions.txt"
+          done < "$work_root/sessions.txt"
 
           if [ ${#PIDS[@]} -eq 0 ]; then
             echo "No active sessions to run!"
@@ -101,16 +139,22 @@ jobs:
           fi
 
           cleanup() {
-            echo "Stopping bot processes..."
+            echo "Stopping bot processes gracefully..."
             for pid in "${PIDS[@]}"; do
-              kill "$pid" 2>/dev/null || true
+              kill -INT "$pid" 2>/dev/null || true
             done
-            sleep 2
+            sleep 5
+            for pid in "${PIDS[@]}"; do
+              kill -TERM "$pid" 2>/dev/null || true
+            done
+            sleep 3
             for pid in "${PIDS[@]}"; do
               kill -9 "$pid" 2>/dev/null || true
             done
           }
           trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
           for i in $(seq 1 2040); do
             alive=0
@@ -130,31 +174,51 @@ jobs:
       - name: Show bot logs
         if: always()
         run: |
-          if [ -n "$MAIN_DIR" ] && [ -d "$MAIN_DIR" ]; then
-            cd "$MAIN_DIR"
-            for f in bot_*.log; do
-              if [ -f "$f" ]; then
-                echo "===== $f ====="
-                tail -n 150 "$f"
-              fi
-            done
-          fi
+          shopt -s nullglob
+          for f in "$GITHUB_WORKSPACE"/bot_*.log; do
+            echo "===== $(basename "$f") ====="
+            tail -n 150 "$f"
+          done
 
       - name: Keep repository active and save state
         if: always()
+        env:
+          BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
         run: |
+          set -e
           cd "$GITHUB_WORKSPACE"
+          sleep 3
 
-          if [ -n "$MAIN_DIR" ] && [ -d "$MAIN_DIR" ]; then
-            for f in "$MAIN_DIR"/state_*.json; do
-              if [ -f "$f" ]; then
-                cp -f "$f" "$GITHUB_WORKSPACE/"
-                echo "Saved state: $(basename "$f")"
+          if [ -n "$BACKUP_PASS" ]; then
+            rm -rf backup_stage
+            mkdir -p backup_stage
+
+            shopt -s nullglob
+            for wd in "$GITHUB_WORKSPACE"/work_*; do
+              if [ -d "$wd" ]; then
+                sess=${wd##*/work_}
+                mkdir -p "backup_stage/$sess"
+                for f in "$wd"/*.spluspy "$wd"/state_*.json "$wd"/*_dump.txt; do
+                  if [ -f "$f" ] && [ -s "$f" ]; then
+                    cp -f "$f" "backup_stage/$sess/"
+                  fi
+                done
+                echo "Staged backup for $sess"
               fi
             done
+
+            if [ -n "$(ls -A backup_stage 2>/dev/null)" ]; then
+              tar -czf - -C backup_stage . | \
+                openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
+                -out "$GITHUB_WORKSPACE/bot_backup.enc"
+              echo "Encrypted backup saved to bot_backup.enc"
+            fi
+          else
+            echo "WARNING: BACKUP_PASS secret missing; skipping encrypted backup"
           fi
 
-          rm -rf "$GITHUB_WORKSPACE/repo_extract"
+          rm -rf "$GITHUB_WORKSPACE/repo_extract" "$GITHUB_WORKSPACE/backup_extract" "$GITHUB_WORKSPACE/backup_stage"
+          rm -rf "$GITHUB_WORKSPACE"/work_* 2>/dev/null || true
           rm -f "$GITHUB_WORKSPACE"/*.spluspy "$GITHUB_WORKSPACE"/*.session 2>/dev/null || true
 
           git config user.name "github-actions[bot]"
@@ -163,20 +227,26 @@ jobs:
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
 
+          git rm --cached -f state_*.json 2>/dev/null || true
+          rm -f state_*.json
+
           git add .last_run .heartbeat
-          for f in state_*.json; do
-            if [ -f "$f" ]; then
-              git add "$f"
-            fi
-          done
+          if [ -f bot_backup.enc ]; then
+            git add bot_backup.enc
+          fi
 
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "chore: save state and keep repository active [skip ci]"
-            git push origin HEAD:main || {
-              echo "Push failed, trying rebase..."
-              git pull --rebase origin main || true
-              git push origin HEAD:main || true
-            }
+            git commit -m "chore: save encrypted per-account backup and keep repo active [skip ci]"
+            for attempt in 1 2 3; do
+              if git push origin HEAD:main; then
+                echo "Push succeeded"
+                break
+              else
+                echo "Push failed (attempt $attempt), pulling rebase..."
+                git pull --rebase origin main || true
+                sleep 3
+              fi
+            done
           fi
