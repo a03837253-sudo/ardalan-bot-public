@@ -13,7 +13,7 @@ permissions:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 290
+    timeout-minutes: 355
 
     steps:
       - name: Wait for previous cancelled run to save state
@@ -29,9 +29,7 @@ jobs:
 
       - name: Extract bot and restore sessions
         env:
-          SECRET_VX_SELF: ${{ secrets.SESSION_VX_SELF }}
-          SECRET_ACC2: ${{ secrets.SESSION_ACC2 }}
-          SECRET_ACC3: ${{ secrets.SESSION_ACC3 }}
+          ALL_SECRETS: ${{ toJSON(secrets) }}
         run: |
           set -e
           set -o pipefail
@@ -47,7 +45,6 @@ jobs:
           MAIN_DIR=$(dirname "$MAIN_PY")
           echo "MAIN_DIR=$MAIN_DIR" >> $GITHUB_ENV
 
-          # Restore state files BEFORE changing directory
           for f in "$GITHUB_WORKSPACE"/state_*.json; do
             if [ -f "$f" ]; then
               cp -f "$f" "$MAIN_DIR/"
@@ -56,24 +53,27 @@ jobs:
           done
 
           cd "$MAIN_DIR"
+          : > "$GITHUB_WORKSPACE/sessions.txt"
 
-          restore_session() {
-            local b64="$1"
-            local out="$2"
-            if [ -z "$b64" ]; then
-              return 0
+          for key in $(echo "$ALL_SECRETS" | jq -r 'keys[] | select(startswith("SESSION_"))'); do
+            b64=$(echo "$ALL_SECRETS" | jq -r --arg k "$key" '.[$k]')
+            if [ -z "$b64" ] || [ "$b64" = "null" ]; then
+              continue
             fi
-            printf '%s' "$b64" | tr -d ' \t\r\n' | base64 -d | gunzip > "$out"
-            if [ ! -s "$out" ]; then
-              echo "ERROR: Restored session $out is empty!"
+
+            base_name=$(echo "${key#SESSION_}" | tr '[:upper:]' '[:lower:]')
+            sess_name="${base_name}_session"
+            out_file="${sess_name}.spluspy"
+
+            printf '%s' "$b64" | tr -d ' \t\r\n' | base64 -d | gunzip > "$out_file"
+            if [ ! -s "$out_file" ]; then
+              echo "ERROR: Restored session $out_file is empty!"
               exit 1
             fi
-            echo "Restored $out ($(wc -c < "$out") bytes)"
-          }
 
-          restore_session "$SECRET_VX_SELF" "vx_self_session.spluspy"
-          restore_session "$SECRET_ACC2" "acc2_session.spluspy"
-          restore_session "$SECRET_ACC3" "acc3_session.spluspy"
+            echo "Restored $out_file ($(wc -c < "$out_file") bytes)"
+            echo "$sess_name" >> "$GITHUB_WORKSPACE/sessions.txt"
+          done
 
           rm -f *-journal *-wal *-shm 2>/dev/null || true
 
@@ -83,28 +83,17 @@ jobs:
           python -m pip install --no-cache-dir spluspy==2.2.12 Telethon==1.46.0
 
       - name: Run bot accounts
-        env:
-          SECRET_VX_SELF: ${{ secrets.SESSION_VX_SELF }}
-          SECRET_ACC2: ${{ secrets.SESSION_ACC2 }}
-          SECRET_ACC3: ${{ secrets.SESSION_ACC3 }}
         run: |
           cd "$MAIN_DIR"
           PIDS=()
 
-          if [ -n "$SECRET_VX_SELF" ] && [ -f "vx_self_session.spluspy" ]; then
-            SESSION=vx_self_session python -u main.py > bot_vx_self.log 2>&1 &
-            PIDS+=($!)
-          fi
-
-          if [ -n "$SECRET_ACC2" ] && [ -f "acc2_session.spluspy" ]; then
-            SESSION=acc2_session python -u main.py > bot_acc2.log 2>&1 &
-            PIDS+=($!)
-          fi
-
-          if [ -n "$SECRET_ACC3" ] && [ -f "acc3_session.spluspy" ]; then
-            SESSION=acc3_session python -u main.py > bot_acc3.log 2>&1 &
-            PIDS+=($!)
-          fi
+          while IFS= read -r sess; do
+            if [ -n "$sess" ] && [ -f "${sess}.spluspy" ]; then
+              SESSION="$sess" python -u main.py > "bot_${sess}.log" 2>&1 &
+              PIDS+=($!)
+              echo "Started $sess with PID $!"
+            fi
+          done < "$GITHUB_WORKSPACE/sessions.txt"
 
           if [ ${#PIDS[@]} -eq 0 ]; then
             echo "No active sessions to run!"
@@ -123,7 +112,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          for i in $(seq 1 1710); do
+          for i in $(seq 1 2040); do
             alive=0
             for pid in "${PIDS[@]}"; do
               if kill -0 "$pid" 2>/dev/null; then
