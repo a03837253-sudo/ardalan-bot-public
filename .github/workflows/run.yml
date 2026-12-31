@@ -57,19 +57,13 @@ p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
 with open(p, 'r', encoding='utf-8') as f:
     text = f.read()
 
-MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v3"
+MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v5"
 if MARKER in text:
-    print("main.py already patched v3, skipping")
+    print("main.py already patched v5, skipping")
 else:
-    print("Patching main.py v3 (all loops)...")
+    print("Patching main.py v5 (safe event loop)...")
 
-    # --- 1) Patch each *_loop: don't self-disable when list empty ---
     def patch_loop_selfdisable(src, running_key):
-        # match:
-        #   if not <anything>:
-        #       STATE["<running_key>"] = False
-        #       save_state()
-        #       break
         pattern = re.compile(
             r'(if not [^\n]+:\n)'
             r'([ \t]+)STATE\["' + re.escape(running_key) + r'"\] = False\n'
@@ -86,7 +80,6 @@ else:
         text, n = patch_loop_selfdisable(text, rk)
         print(f"  self-disable patch {rk}: {n}")
 
-    # --- 2) Persist afi_enabled on /afi and /afioff handlers ---
     def inject_after_line(src, marker, injections):
         lines = src.split('\n')
         out = []
@@ -114,11 +107,9 @@ else:
     )
     print(f"  /afioff handler patch: {n}")
 
-    # --- 3) Auto-start block after client.start() ---
     auto_block = '''client.start()
 
-async def _auto_start_loops_patch_v3():
-    # forward
+async def _auto_start_loops_patch_v5():
     try:
         if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
             if not globals().get("_FWD_TASK_ACTIVE"):
@@ -127,7 +118,6 @@ async def _auto_start_loops_patch_v3():
     except Exception as e:
         print("auto-start forward err:", e)
 
-    # counter
     try:
         if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
             asyncio.create_task(counter_loop())
@@ -135,7 +125,6 @@ async def _auto_start_loops_patch_v3():
     except Exception as e:
         print("auto-start counter err:", e)
 
-    # spam
     try:
         if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
             asyncio.create_task(spam_loop())
@@ -143,7 +132,6 @@ async def _auto_start_loops_patch_v3():
     except Exception as e:
         print("auto-start spam err:", e)
 
-    # enemy
     try:
         if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
             asyncio.create_task(enemy_loop())
@@ -151,7 +139,6 @@ async def _auto_start_loops_patch_v3():
     except Exception as e:
         print("auto-start enemy err:", e)
 
-    # clock
     try:
         if STATE.get("clock_on"):
             try:
@@ -165,7 +152,6 @@ async def _auto_start_loops_patch_v3():
     except Exception as e:
         print("auto-start clock err:", e)
 
-    # afi
     try:
         afi_active = (
             STATE.get("afi_enabled") or STATE.get("afi_running") or STATE.get("afi_active") or
@@ -187,10 +173,15 @@ async def _auto_start_loops_patch_v3():
         print("auto-start afi err:", e)
 
 try:
-    _l = getattr(client, "loop", None)
-    if _l is None:
-        _l = asyncio.get_event_loop()
-    _l.create_task(_auto_start_loops_patch_v3())
+    try:
+        _loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            _loop = asyncio.get_event_loop()
+        except RuntimeError:
+            _loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(_loop)
+    _loop.create_task(_auto_start_loops_patch_v5())
     print("auto-start scheduled")
 except Exception as e:
     print("auto-start schedule err:", e)
@@ -204,15 +195,13 @@ client.run_until_disconnected()'''
     )
     print(f"  auto-start block: {n}")
 
-    # marker at top
     text = MARKER + "\n" + text
 
     with open(p, 'w', encoding='utf-8') as f:
         f.write(text)
-    print("main.py patched v3 successfully")
+    print("main.py patched v5 successfully")
 PYEOF
 
-          # Restore latest backup
           rm -rf backup_extract
           mkdir -p backup_extract
 
@@ -327,7 +316,6 @@ for sess in sessions:
                 print(f"  {k}: str(len={len(v)})")
             else:
                 print(f"  {k}: {v}")
-    # also print any extra afi_* keys
     for k in sorted(data.keys()):
         if k.startswith('afi_') and k not in keys:
             v = data[k]
