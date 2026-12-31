@@ -57,11 +57,11 @@ p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
 with open(p, 'r', encoding='utf-8') as f:
     text = f.read()
 
-MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v5"
+MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v6"
 if MARKER in text:
-    print("main.py already patched v5, skipping")
+    print("main.py already patched v6, skipping")
 else:
-    print("Patching main.py v5 (safe event loop)...")
+    print("Patching main.py v6 (safe event loop)...")
 
     def patch_loop_selfdisable(src, running_key):
         pattern = re.compile(
@@ -109,7 +109,7 @@ else:
 
     auto_block = '''client.start()
 
-async def _auto_start_loops_patch_v5():
+async def _auto_start_loops_patch_v6():
     try:
         if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
             if not globals().get("_FWD_TASK_ACTIVE"):
@@ -181,7 +181,7 @@ try:
         except RuntimeError:
             _loop = asyncio.new_event_loop()
             asyncio.set_event_loop(_loop)
-    _loop.create_task(_auto_start_loops_patch_v5())
+    _loop.create_task(_auto_start_loops_patch_v6())
     print("auto-start scheduled")
 except Exception as e:
     print("auto-start schedule err:", e)
@@ -199,7 +199,7 @@ client.run_until_disconnected()'''
 
     with open(p, 'w', encoding='utf-8') as f:
         f.write(text)
-    print("main.py patched v5 successfully")
+    print("main.py patched v6 successfully")
 PYEOF
 
           rm -rf backup_extract
