@@ -123,57 +123,46 @@ jobs:
             exit 1
           fi
 
-      - name: Patch state files to force persistent forwarding
-        run: |
-          python3 << 'PYEOF'
-          import json, glob, os
-
-          patched = 0
-          for f in sorted(glob.glob("work_*/state_*.json")):
-              try:
-                  with open(f, 'r', encoding='utf-8') as fh:
-                      data = json.load(fh)
-
-                  has_config = False
-                  for key in ['forward_interval', 'forward_sent', 'forward_target',
-                              'forward_chat_id', 'forward_dest']:
-                      if key in data and data[key] is not None:
-                          has_config = True
-                          break
-
-                  if has_config:
-                      old = data.get('forward_running', 'missing')
-                      data['forward_running'] = True
-                      with open(f, 'w', encoding='utf-8') as fh:
-                          json.dump(data, fh, ensure_ascii=False)
-                      print(f"Patched {os.path.basename(f)}: forward_running={old} -> True")
-                      patched += 1
-                  else:
-                      print(f"Skipped {os.path.basename(f)}: no forwarding config")
-              except Exception as e:
-                  print(f"Error in {f}: {e}")
-
-          print(f"Total patched: {patched}")
-          PYEOF
-
-      - name: Show state diagnostic
+      - name: Preserve state and detailed diagnostic
         run: |
           python3 << 'PYEOF'
           import json, glob, os
 
           keys_of_interest = [
-              'forward_interval', 'forward_running', 'forward_sent',
-              'picked_forward_msg', 'afi_enabled', 'afi_interval',
-              'afi_running', 'forward_target', 'forward_dest'
+              'forward_running', 'picked_forward_msg', 'forward_sent',
+              'forward_interval', 'forward_target', 'forward_dest',
+              'forward_chat_id', 'afi_running', 'afi_enabled', 'afi_interval',
+              'afi_contacts'
           ]
 
           for f in sorted(glob.glob("work_*/state_*.json")):
               try:
                   with open(f, 'r', encoding='utf-8') as fh:
                       data = json.load(fh)
-                  out = {k: data.get(k) for k in keys_of_interest if k in data}
+
                   print(f"=== {os.path.basename(f)} ===")
-                  print(json.dumps(out, ensure_ascii=False))
+                  for k in keys_of_interest:
+                      if k in data:
+                          print(f"  {k}: {data[k]}")
+                      else:
+                          print(f"  {k}: <missing>")
+
+                  # Diagnostic warnings
+                  fr = data.get('forward_running')
+                  pf = data.get('picked_forward_msg')
+                  fi = data.get('forward_interval')
+                  afi_r = data.get('afi_running')
+                  afi_e = data.get('afi_enabled')
+
+                  if fr is True and (pf is None or pf == 'null' or pf == '' or pf == 0):
+                      print(f"  >>> ISSUE: forward_running=True but picked_forward_msg is empty/None — nothing to forward")
+                  if fr is True and (fi is None or fi == 0):
+                      print(f"  >>> ISSUE: forward_running=True but forward_interval is missing/0")
+                  if afi_r is True and afi_e is not True:
+                      print(f"  >>> ISSUE: afi_running=True but afi_enabled={afi_e}")
+                  if afi_e is True and afi_r is not True:
+                      print(f"  >>> ISSUE: afi_enabled=True but afi_running={afi_r}")
+
               except Exception as e:
                   print(f"Error reading {f}: {e}")
           PYEOF
