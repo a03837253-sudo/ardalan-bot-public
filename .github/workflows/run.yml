@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Extract bot and restore latest backup
+      - name: Extract bot and patch main.py
         env:
           ALL_SECRETS: ${{ toJSON(secrets) }}
           BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
@@ -46,14 +46,177 @@ jobs:
           fi
 
           BOT_SRC_DIR=$(dirname "$MAIN_PY")
+          export BOT_SRC_DIR
           echo "BOT_SRC_DIR=$BOT_SRC_DIR" >> $GITHUB_ENV
           echo "WORK_ROOT=$GITHUB_WORKSPACE" >> $GITHUB_ENV
 
+          python3 << 'PYEOF'
+import os, re
+
+p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
+with open(p, 'r', encoding='utf-8') as f:
+    text = f.read()
+
+MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v3"
+if MARKER in text:
+    print("main.py already patched v3, skipping")
+else:
+    print("Patching main.py v3 (all loops)...")
+
+    # --- 1) Patch each *_loop: don't self-disable when list empty ---
+    def patch_loop_selfdisable(src, running_key):
+        # match:
+        #   if not <anything>:
+        #       STATE["<running_key>"] = False
+        #       save_state()
+        #       break
+        pattern = re.compile(
+            r'(if not [^\n]+:\n)'
+            r'([ \t]+)STATE\["' + re.escape(running_key) + r'"\] = False\n'
+            r'\2save_state\(\)\n'
+            r'\2break\b'
+        )
+        new_src, count = pattern.subn(
+            r'\1\2await asyncio.sleep(2)\n\2continue',
+            src
+        )
+        return new_src, count
+
+    for rk in ('forward_running', 'counter_running', 'spam_running', 'enemy_running'):
+        text, n = patch_loop_selfdisable(text, rk)
+        print(f"  self-disable patch {rk}: {n}")
+
+    # --- 2) Persist afi_enabled on /afi and /afioff handlers ---
+    def inject_after_line(src, marker, injections):
+        lines = src.split('\n')
+        out = []
+        count = 0
+        for line in lines:
+            out.append(line)
+            if line.strip() == marker:
+                base_indent = line[:len(line) - len(line.lstrip())] + '    '
+                for inj in injections:
+                    out.append(base_indent + inj)
+                count += 1
+        return '\n'.join(out), count
+
+    text, n = inject_after_line(
+        text,
+        'elif text == "/afi":',
+        ['STATE["afi_enabled"] = True', 'save_state()']
+    )
+    print(f"  /afi handler patch: {n}")
+
+    text, n = inject_after_line(
+        text,
+        'elif text in ("/afioff", "/afiof", "/afistop", "/afi off"):',
+        ['STATE["afi_enabled"] = False', 'save_state()']
+    )
+    print(f"  /afioff handler patch: {n}")
+
+    # --- 3) Auto-start block after client.start() ---
+    auto_block = '''client.start()
+
+async def _auto_start_loops_patch_v3():
+    # forward
+    try:
+        if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
+            if not globals().get("_FWD_TASK_ACTIVE"):
+                asyncio.create_task(forward_loop())
+                print("auto-started forward_loop")
+    except Exception as e:
+        print("auto-start forward err:", e)
+
+    # counter
+    try:
+        if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
+            asyncio.create_task(counter_loop())
+            print("auto-started counter_loop")
+    except Exception as e:
+        print("auto-start counter err:", e)
+
+    # spam
+    try:
+        if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
+            asyncio.create_task(spam_loop())
+            print("auto-started spam_loop")
+    except Exception as e:
+        print("auto-start spam err:", e)
+
+    # enemy
+    try:
+        if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
+            asyncio.create_task(enemy_loop())
+            print("auto-started enemy_loop")
+    except Exception as e:
+        print("auto-start enemy err:", e)
+
+    # clock
+    try:
+        if STATE.get("clock_on"):
+            try:
+                if not CLOCK_TASKS.get("started"):
+                    CLOCK_TASKS["started"] = True
+                    asyncio.create_task(_clock_loop())
+                    print("auto-started _clock_loop")
+            except NameError:
+                asyncio.create_task(_clock_loop())
+                print("auto-started _clock_loop")
+    except Exception as e:
+        print("auto-start clock err:", e)
+
+    # afi
+    try:
+        afi_active = (
+            STATE.get("afi_enabled") or STATE.get("afi_running") or STATE.get("afi_active") or
+            any(STATE.get(k) for k in (
+                "afi_targets", "afi_chats", "afi_groups", "afi_gids",
+                "afi_contacts", "afi_target_ids", "afi_chat_ids"
+            ))
+        )
+        if afi_active:
+            try:
+                if not AFI_TASKS.get("started"):
+                    AFI_TASKS["started"] = True
+                    asyncio.create_task(afi_loop(client))
+                    print("auto-started afi_loop")
+            except NameError:
+                asyncio.create_task(afi_loop(client))
+                print("auto-started afi_loop")
+    except Exception as e:
+        print("auto-start afi err:", e)
+
+try:
+    _l = getattr(client, "loop", None)
+    if _l is None:
+        _l = asyncio.get_event_loop()
+    _l.create_task(_auto_start_loops_patch_v3())
+    print("auto-start scheduled")
+except Exception as e:
+    print("auto-start schedule err:", e)
+
+client.run_until_disconnected()'''
+
+    text, n = re.subn(
+        r'client\.start\(\)\s*\n\s*client\.run_until_disconnected\(\)',
+        auto_block,
+        text
+    )
+    print(f"  auto-start block: {n}")
+
+    # marker at top
+    text = MARKER + "\n" + text
+
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(text)
+    print("main.py patched v3 successfully")
+PYEOF
+
+          # Restore latest backup
           rm -rf backup_extract
           mkdir -p backup_extract
 
           BACKUP_FILE=""
-
           if git fetch origin state-backup 2>/dev/null; then
             if git show origin/state-backup:bot_backup.enc > /tmp/restored_from_branch.enc 2>/dev/null; then
               if [ -s /tmp/restored_from_branch.enc ]; then
@@ -114,6 +277,10 @@ jobs:
               echo "Restored initial session from Secret for $sess_name"
             fi
 
+            if [ "$sess_name" != "vx_self_session" ]; then
+              rm -f "$work_dir/state_vx_self_session.json"
+            fi
+
             rm -f "$work_dir"/*-journal "$work_dir"/*-wal "$work_dir"/*-shm "$work_dir"/*.session-journal 2>/dev/null || true
             echo "$sess_name" >> "$GITHUB_WORKSPACE/sessions.txt"
           done
@@ -123,49 +290,54 @@ jobs:
             exit 1
           fi
 
-      - name: Preserve state and detailed diagnostic
+      - name: Diagnostic state (all loops)
         run: |
           python3 << 'PYEOF'
-          import json, glob, os
+import os, json
 
-          keys_of_interest = [
-              'forward_running', 'picked_forward_msg', 'forward_sent',
-              'forward_interval', 'forward_target', 'forward_dest',
-              'forward_chat_id', 'afi_running', 'afi_enabled', 'afi_interval',
-              'afi_contacts'
-          ]
+work_root = os.environ['WORK_ROOT']
+sessions = [l.strip() for l in open(os.path.join(work_root, 'sessions.txt')) if l.strip()]
 
-          for f in sorted(glob.glob("work_*/state_*.json")):
-              try:
-                  with open(f, 'r', encoding='utf-8') as fh:
-                      data = json.load(fh)
+for sess in sessions:
+    p = os.path.join(work_root, f'work_{sess}', f'state_{sess}.json')
+    print(f"=== {sess} ===")
+    if not os.path.exists(p):
+        print("  (no state file)")
+        continue
+    try:
+        data = json.load(open(p, encoding='utf-8'))
+    except Exception as e:
+        print("  read error:", e)
+        continue
 
-                  print(f"=== {os.path.basename(f)} ===")
-                  for k in keys_of_interest:
-                      if k in data:
-                          print(f"  {k}: {data[k]}")
-                      else:
-                          print(f"  {k}: <missing>")
-
-                  # Diagnostic warnings
-                  fr = data.get('forward_running')
-                  pf = data.get('picked_forward_msg')
-                  fi = data.get('forward_interval')
-                  afi_r = data.get('afi_running')
-                  afi_e = data.get('afi_enabled')
-
-                  if fr is True and (pf is None or pf == 'null' or pf == '' or pf == 0):
-                      print(f"  >>> ISSUE: forward_running=True but picked_forward_msg is empty/None — nothing to forward")
-                  if fr is True and (fi is None or fi == 0):
-                      print(f"  >>> ISSUE: forward_running=True but forward_interval is missing/0")
-                  if afi_r is True and afi_e is not True:
-                      print(f"  >>> ISSUE: afi_running=True but afi_enabled={afi_e}")
-                  if afi_e is True and afi_r is not True:
-                      print(f"  >>> ISSUE: afi_enabled=True but afi_running={afi_r}")
-
-              except Exception as e:
-                  print(f"Error reading {f}: {e}")
-          PYEOF
+    keys = [
+        'forward_running', 'counter_running', 'spam_running',
+        'enemy_running', 'clock_on', 'afi_enabled',
+        'picked_forward_msgs', 'forward_targets',
+        'counter_msgs', 'counter_targets',
+        'spam_text', 'spam_targets',
+        'enemy_msgs', 'enemy_targets',
+    ]
+    for k in keys:
+        if k in data:
+            v = data[k]
+            if isinstance(v, list):
+                print(f"  {k}: list(len={len(v)}) first={v[:2]}")
+            elif isinstance(v, str) and len(v) > 40:
+                print(f"  {k}: str(len={len(v)})")
+            else:
+                print(f"  {k}: {v}")
+    # also print any extra afi_* keys
+    for k in sorted(data.keys()):
+        if k.startswith('afi_') and k not in keys:
+            v = data[k]
+            if isinstance(v, list):
+                print(f"  [extra] {k}: list(len={len(v)}) first={v[:2]}")
+            elif isinstance(v, dict):
+                print(f"  [extra] {k}: dict(keys={list(v.keys())[:5]})")
+            else:
+                print(f"  [extra] {k}: {v}")
+PYEOF
 
       - name: Install dependencies
         run: |
@@ -258,6 +430,7 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
 
+          # TEST 15min (change 90 -> 1440 for production 4h)
           for i in $(seq 1 90); do
             alive=0
             for pid in "${PIDS[@]}"; do
@@ -279,7 +452,9 @@ jobs:
           shopt -s nullglob
           for f in "$GITHUB_WORKSPACE"/bot_*.log; do
             echo "===== $(basename "$f") ====="
-            tail -n 150 "$f"
+            grep -E "auto-started|auto-start|patched|_loop" "$f" | head -n 30
+            echo "--- last 60 lines ---"
+            tail -n 60 "$f"
           done
 
       - name: Final save state
