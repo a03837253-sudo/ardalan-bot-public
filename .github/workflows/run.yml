@@ -51,156 +51,162 @@ jobs:
           echo "WORK_ROOT=$GITHUB_WORKSPACE" >> $GITHUB_ENV
 
           python3 << 'PYEOF'
-import os, re
+          import os, re
 
-p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
-with open(p, 'r', encoding='utf-8') as f:
-    text = f.read()
+          p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
+          with open(p, 'r', encoding='utf-8') as f:
+              text = f.read()
 
-MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v6"
-if MARKER in text:
-    print("main.py already patched v6, skipping")
-else:
-    print("Patching main.py v6 (safe event loop)...")
+          MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v7"
+          if MARKER in text:
+              print("main.py already patched v7, skipping")
+          else:
+              print("Patching main.py v7...")
 
-    def patch_loop_selfdisable(src, running_key):
-        pattern = re.compile(
-            r'(if not [^\n]+:\n)'
-            r'([ \t]+)STATE\["' + re.escape(running_key) + r'"\] = False\n'
-            r'\2save_state\(\)\n'
-            r'\2break\b'
-        )
-        new_src, count = pattern.subn(
-            r'\1\2await asyncio.sleep(2)\n\2continue',
-            src
-        )
-        return new_src, count
+              def patch_selfdisable(src, running_key):
+                  pattern = re.compile(
+                      r'(if not [^\n]+:\n)'
+                      r'([ \t]+)STATE\["' + re.escape(running_key) + r'"\] = False\n'
+                      r'\2save_state\(\)\n'
+                      r'\2break\b'
+                  )
+                  new_src, count = pattern.subn(
+                      r'\1\2await asyncio.sleep(2)\n\2continue',
+                      src
+                  )
+                  return new_src, count
 
-    for rk in ('forward_running', 'counter_running', 'spam_running', 'enemy_running'):
-        text, n = patch_loop_selfdisable(text, rk)
-        print(f"  self-disable patch {rk}: {n}")
+              for rk in ('forward_running', 'counter_running', 'spam_running', 'enemy_running'):
+                  text, n = patch_selfdisable(text, rk)
+                  print(f"self-disable patch {rk}: {n}")
 
-    def inject_after_line(src, marker, injections):
-        lines = src.split('\n')
-        out = []
-        count = 0
-        for line in lines:
-            out.append(line)
-            if line.strip() == marker:
-                base_indent = line[:len(line) - len(line.lstrip())] + '    '
-                for inj in injections:
-                    out.append(base_indent + inj)
-                count += 1
-        return '\n'.join(out), count
+              def inject_after(src, marker, injections):
+                  lines = src.split('\n')
+                  out = []
+                  count = 0
+                  for line in lines:
+                      out.append(line)
+                      if line.strip() == marker:
+                          base_indent = line[:len(line) - len(line.lstrip())] + '    '
+                          for inj in injections:
+                              out.append(base_indent + inj)
+                          count += 1
+                  return '\n'.join(out), count
 
-    text, n = inject_after_line(
-        text,
-        'elif text == "/afi":',
-        ['STATE["afi_enabled"] = True', 'save_state()']
-    )
-    print(f"  /afi handler patch: {n}")
+              text, n = inject_after(
+                  text,
+                  'elif text == "/afi":',
+                  ['STATE["afi_enabled"] = True', 'save_state()']
+              )
+              print(f"/afi handler patch: {n}")
 
-    text, n = inject_after_line(
-        text,
-        'elif text in ("/afioff", "/afiof", "/afistop", "/afi off"):',
-        ['STATE["afi_enabled"] = False', 'save_state()']
-    )
-    print(f"  /afioff handler patch: {n}")
+              text, n = inject_after(
+                  text,
+                  'elif text in ("/afioff", "/afiof", "/afistop", "/afi off"):',
+                  ['STATE["afi_enabled"] = False', 'save_state()']
+              )
+              print(f"/afioff handler patch: {n}")
 
-    auto_block = '''client.start()
+              auto_block = '''client.start()
 
-async def _auto_start_loops_patch_v6():
-    try:
-        if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
-            if not globals().get("_FWD_TASK_ACTIVE"):
-                asyncio.create_task(forward_loop())
-                print("auto-started forward_loop")
-    except Exception as e:
-        print("auto-start forward err:", e)
+          async def _auto_start_and_run():
+              try:
+                  if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
+                      if not globals().get("_FWD_TASK_ACTIVE"):
+                          asyncio.create_task(forward_loop())
+                          print("auto-started forward_loop")
+              except Exception as e:
+                  print("auto-start forward err:", e)
 
-    try:
-        if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
-            asyncio.create_task(counter_loop())
-            print("auto-started counter_loop")
-    except Exception as e:
-        print("auto-start counter err:", e)
+              try:
+                  if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
+                      asyncio.create_task(counter_loop())
+                      print("auto-started counter_loop")
+              except Exception as e:
+                  print("auto-start counter err:", e)
 
-    try:
-        if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
-            asyncio.create_task(spam_loop())
-            print("auto-started spam_loop")
-    except Exception as e:
-        print("auto-start spam err:", e)
+              try:
+                  if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
+                      asyncio.create_task(spam_loop())
+                      print("auto-started spam_loop")
+              except Exception as e:
+                  print("auto-start spam err:", e)
 
-    try:
-        if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
-            asyncio.create_task(enemy_loop())
-            print("auto-started enemy_loop")
-    except Exception as e:
-        print("auto-start enemy err:", e)
+              try:
+                  if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
+                      asyncio.create_task(enemy_loop())
+                      print("auto-started enemy_loop")
+              except Exception as e:
+                  print("auto-start enemy err:", e)
 
-    try:
-        if STATE.get("clock_on"):
-            try:
-                if not CLOCK_TASKS.get("started"):
-                    CLOCK_TASKS["started"] = True
-                    asyncio.create_task(_clock_loop())
-                    print("auto-started _clock_loop")
-            except NameError:
-                asyncio.create_task(_clock_loop())
-                print("auto-started _clock_loop")
-    except Exception as e:
-        print("auto-start clock err:", e)
+              try:
+                  if STATE.get("clock_on"):
+                      try:
+                          if not CLOCK_TASKS.get("started"):
+                              CLOCK_TASKS["started"] = True
+                              asyncio.create_task(_clock_loop())
+                              print("auto-started _clock_loop")
+                      except NameError:
+                          asyncio.create_task(_clock_loop())
+                          print("auto-started _clock_loop")
+              except Exception as e:
+                  print("auto-start clock err:", e)
 
-    try:
-        afi_active = (
-            STATE.get("afi_enabled") or STATE.get("afi_running") or STATE.get("afi_active") or
-            any(STATE.get(k) for k in (
-                "afi_targets", "afi_chats", "afi_groups", "afi_gids",
-                "afi_contacts", "afi_target_ids", "afi_chat_ids"
-            ))
-        )
-        if afi_active:
-            try:
-                if not AFI_TASKS.get("started"):
-                    AFI_TASKS["started"] = True
-                    asyncio.create_task(afi_loop(client))
-                    print("auto-started afi_loop")
-            except NameError:
-                asyncio.create_task(afi_loop(client))
-                print("auto-started afi_loop")
-    except Exception as e:
-        print("auto-start afi err:", e)
+              try:
+                  afi_enabled = STATE.get("afi_enabled")
+                  if afi_enabled is None:
+                      afi_active = any(STATE.get(k) for k in (
+                          "afi_targets", "afi_chats", "afi_groups", "afi_gids",
+                          "afi_contacts", "afi_target_ids", "afi_chat_ids", "afi_ids", "afi_list", "afi_watch"
+                      ))
+                  else:
+                      afi_active = bool(afi_enabled)
+                  if afi_active and STATE.get("afi_interval"):
+                      try:
+                          if not AFI_TASKS.get("started"):
+                              AFI_TASKS["started"] = True
+                              asyncio.create_task(afi_loop(client))
+                              print("auto-started afi_loop")
+                      except NameError:
+                          asyncio.create_task(afi_loop(client))
+                          print("auto-started afi_loop")
+              except Exception as e:
+                  print("auto-start afi err:", e)
 
-try:
-    try:
-        _loop = asyncio.get_running_loop()
-    except RuntimeError:
-        try:
-            _loop = asyncio.get_event_loop()
-        except RuntimeError:
-            _loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(_loop)
-    _loop.create_task(_auto_start_loops_patch_v6())
-    print("auto-start scheduled")
-except Exception as e:
-    print("auto-start schedule err:", e)
+              try:
+                  await client.run_until_disconnected()
+              except Exception as e:
+                  print("run_until_disconnected err:", e)
 
-client.run_until_disconnected()'''
+          try:
+              try:
+                  _loop = asyncio.get_running_loop()
+              except RuntimeError:
+                  try:
+                      _loop = asyncio.get_event_loop()
+                  except RuntimeError:
+                      _loop = asyncio.new_event_loop()
+                      asyncio.set_event_loop(_loop)
+              _loop.run_until_complete(_auto_start_and_run())
+          except Exception as e:
+              print("auto-start runner err:", e)
+              try:
+                  client.run_until_disconnected()
+              except Exception:
+                  pass'''
 
-    text, n = re.subn(
-        r'client\.start\(\)\s*\n\s*client\.run_until_disconnected\(\)',
-        auto_block,
-        text
-    )
-    print(f"  auto-start block: {n}")
+              text, n = re.subn(
+                  r'client\.start\(\)\s*\n\s*client\.run_until_disconnected\(\)',
+                  auto_block,
+                  text
+              )
+              print(f"auto-start block: {n}")
 
-    text = MARKER + "\n" + text
-
-    with open(p, 'w', encoding='utf-8') as f:
-        f.write(text)
-    print("main.py patched v6 successfully")
-PYEOF
+              text = MARKER + "\n" + text
+              with open(p, 'w', encoding='utf-8') as f:
+                  f.write(text)
+              print("main.py patched v7 successfully")
+          PYEOF
 
           rm -rf backup_extract
           mkdir -p backup_extract
@@ -278,54 +284,6 @@ PYEOF
             echo "ERROR: No SESSION_* secrets found!"
             exit 1
           fi
-
-      - name: Diagnostic state (all loops)
-        run: |
-          python3 << 'PYEOF'
-import os, json
-
-work_root = os.environ['WORK_ROOT']
-sessions = [l.strip() for l in open(os.path.join(work_root, 'sessions.txt')) if l.strip()]
-
-for sess in sessions:
-    p = os.path.join(work_root, f'work_{sess}', f'state_{sess}.json')
-    print(f"=== {sess} ===")
-    if not os.path.exists(p):
-        print("  (no state file)")
-        continue
-    try:
-        data = json.load(open(p, encoding='utf-8'))
-    except Exception as e:
-        print("  read error:", e)
-        continue
-
-    keys = [
-        'forward_running', 'counter_running', 'spam_running',
-        'enemy_running', 'clock_on', 'afi_enabled',
-        'picked_forward_msgs', 'forward_targets',
-        'counter_msgs', 'counter_targets',
-        'spam_text', 'spam_targets',
-        'enemy_msgs', 'enemy_targets',
-    ]
-    for k in keys:
-        if k in data:
-            v = data[k]
-            if isinstance(v, list):
-                print(f"  {k}: list(len={len(v)}) first={v[:2]}")
-            elif isinstance(v, str) and len(v) > 40:
-                print(f"  {k}: str(len={len(v)})")
-            else:
-                print(f"  {k}: {v}")
-    for k in sorted(data.keys()):
-        if k.startswith('afi_') and k not in keys:
-            v = data[k]
-            if isinstance(v, list):
-                print(f"  [extra] {k}: list(len={len(v)}) first={v[:2]}")
-            elif isinstance(v, dict):
-                print(f"  [extra] {k}: dict(keys={list(v.keys())[:5]})")
-            else:
-                print(f"  [extra] {k}: {v}")
-PYEOF
 
       - name: Install dependencies
         run: |
@@ -440,7 +398,7 @@ PYEOF
           shopt -s nullglob
           for f in "$GITHUB_WORKSPACE"/bot_*.log; do
             echo "===== $(basename "$f") ====="
-            grep -E "auto-started|auto-start|patched|_loop" "$f" | head -n 30
+            grep -E "auto-started|auto-start|patched|_loop|err" "$f" | head -n 30
             echo "--- last 60 lines ---"
             tail -n 60 "$f"
           done
