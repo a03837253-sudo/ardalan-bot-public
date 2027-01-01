@@ -1,10 +1,10 @@
-name: Run ArdalanBot Multi-Account
+name: Run ArdalanBot
 
 on:
   workflow_dispatch:
 
 concurrency:
-  group: ardalan-bot-run-v6
+  group: ardalan-bot-run-v7
   cancel-in-progress: true
 
 permissions:
@@ -19,7 +19,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install --prefer-binary spluspy==2.2.12 Telethon==1.46.0
       - run: bash run_bot.sh
         env:
           ALL_SECRETS: ${{ toJSON(secrets) }}
