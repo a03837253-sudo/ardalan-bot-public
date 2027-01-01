@@ -16,18 +16,23 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Record workflow start time
-        run: echo "WORKFLOW_START_TIME=$(date +%s)" >> $GITHUB_ENV
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cache-${{ hashFiles('ArdalanBot_CLEAN.zip') }}
+          restore-keys: |
+            pip-cache-
 
       - name: Extract bot and patch main.py
         env:
@@ -36,6 +41,8 @@ jobs:
         run: |
           set -e
           set -o pipefail
+
+          echo "WORKFLOW_START_TIME=$(date +%s)" >> $GITHUB_ENV
 
           unzip -o ArdalanBot_CLEAN.zip -d repo_extract
 
@@ -50,18 +57,18 @@ jobs:
           echo "BOT_SRC_DIR=$BOT_SRC_DIR" >> $GITHUB_ENV
           echo "WORK_ROOT=$GITHUB_WORKSPACE" >> $GITHUB_ENV
 
-          python3 << 'PYEOF'
+          cat > /tmp/patch_main.py << 'PATCHEOF'
           import os, re
 
           p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
           with open(p, 'r', encoding='utf-8') as f:
               text = f.read()
 
-          MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v7"
+          MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v9"
           if MARKER in text:
-              print("main.py already patched v7, skipping")
+              print("main.py already patched v9, skipping")
           else:
-              print("Patching main.py v7...")
+              print("Patching main.py v9...")
 
               def patch_selfdisable(src, running_key):
                   pattern = re.compile(
@@ -109,104 +116,289 @@ jobs:
 
               auto_block = '''client.start()
 
-          async def _auto_start_and_run():
-              try:
-                  if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
-                      if not globals().get("_FWD_TASK_ACTIVE"):
-                          asyncio.create_task(forward_loop())
-                          print("auto-started forward_loop")
-              except Exception as e:
-                  print("auto-start forward err:", e)
+# ===== Shared Message Bridge =====
+_SHARED_DIR = os.path.join(os.environ.get('GITHUB_WORKSPACE', '/tmp'), 'shared_mb')
+try:
+    os.makedirs(_SHARED_DIR, exist_ok=True)
+except Exception as _e:
+    print(f"shared_mb dir err: {_e}")
 
-              try:
-                  if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
-                      asyncio.create_task(counter_loop())
-                      print("auto-started counter_loop")
-              except Exception as e:
-                  print("auto-start counter err:", e)
+_SESSION_SHORT = SESSION.replace('_session', '') if '_session' in SESSION else SESSION
+print(f"shared_mb: session_short={_SESSION_SHORT}, dir={_SHARED_DIR}")
 
-              try:
-                  if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
-                      asyncio.create_task(spam_loop())
-                      print("auto-started spam_loop")
-              except Exception as e:
-                  print("auto-start spam err:", e)
+async def _shared_pull_watcher():
+    while True:
+        try:
+            req_path = os.path.join(_SHARED_DIR, f"{_SESSION_SHORT}_request.json")
+            resp_path = os.path.join(_SHARED_DIR, f"{_SESSION_SHORT}_response.json")
+            if os.path.exists(req_path):
+                try:
+                    with open(req_path, 'r') as f:
+                        req = json.load(f)
+                    os.remove(req_path)
+                except Exception as _e:
+                    print(f"shared_mb req read err: {_e}")
+                    await asyncio.sleep(1)
+                    continue
 
-              try:
-                  if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
-                      asyncio.create_task(enemy_loop())
-                      print("auto-started enemy_loop")
-              except Exception as e:
-                  print("auto-start enemy err:", e)
+                req_id = str(req.get('id', ''))
+                pv_name = str(req.get('pv_name', '')).strip()
+                delete_after = bool(req.get('delete_after', False))
 
-              try:
-                  if STATE.get("clock_on"):
-                      try:
-                          if not CLOCK_TASKS.get("started"):
-                              CLOCK_TASKS["started"] = True
-                              asyncio.create_task(_clock_loop())
-                              print("auto-started _clock_loop")
-                      except NameError:
-                          asyncio.create_task(_clock_loop())
-                          print("auto-started _clock_loop")
-              except Exception as e:
-                  print("auto-start clock err:", e)
+                resp = {'id': req_id, 'success': False, 'error': 'unknown'}
 
-              try:
-                  afi_enabled = STATE.get("afi_enabled")
-                  if afi_enabled is None:
-                      afi_active = any(STATE.get(k) for k in (
-                          "afi_targets", "afi_chats", "afi_groups", "afi_gids",
-                          "afi_contacts", "afi_target_ids", "afi_chat_ids", "afi_ids", "afi_list", "afi_watch"
-                      ))
-                  else:
-                      afi_active = bool(afi_enabled)
-                  if afi_active and STATE.get("afi_interval"):
-                      try:
-                          if not AFI_TASKS.get("started"):
-                              AFI_TASKS["started"] = True
-                              asyncio.create_task(afi_loop(client))
-                              print("auto-started afi_loop")
-                      except NameError:
-                          asyncio.create_task(afi_loop(client))
-                          print("auto-started afi_loop")
-              except Exception as e:
-                  print("auto-start afi err:", e)
+                try:
+                    found_id = None
+                    for d in STATE.get('dialogs_cache', []):
+                        if isinstance(d, dict):
+                            dn = str(d.get('name', '')).strip().lower()
+                            if dn == pv_name.lower():
+                                found_id = d.get('id')
+                                break
 
-              try:
-                  await client.run_until_disconnected()
-              except Exception as e:
-                  print("run_until_disconnected err:", e)
+                    if not found_id:
+                        resp = {'id': req_id, 'success': False, 'error': f'PV not found: {pv_name}'}
+                    else:
+                        entity = await client.get_entity(int(found_id))
+                        msgs = await client.get_messages(entity, limit=1)
+                        if not msgs:
+                            resp = {'id': req_id, 'success': False, 'error': 'no messages in PV'}
+                        else:
+                            m = msgs[0]
+                            resp = {
+                                'id': req_id,
+                                'success': True,
+                                'message': m.message or '',
+                                'msg_id': m.id,
+                                'date': str(m.date),
+                                'from_id': m.sender_id,
+                            }
+                            if m.media:
+                                resp['has_media'] = True
+                                if getattr(m, 'photo', None):
+                                    resp['media_type'] = 'photo'
+                                elif getattr(m, 'voice', None):
+                                    resp['media_type'] = 'voice'
+                                elif getattr(m, 'video', None):
+                                    resp['media_type'] = 'video'
+                                elif getattr(m, 'audio', None):
+                                    resp['media_type'] = 'audio'
+                                elif getattr(m, 'sticker', None):
+                                    resp['media_type'] = 'sticker'
+                                elif getattr(m, 'document', None):
+                                    resp['media_type'] = 'document'
+                                else:
+                                    resp['media_type'] = 'other'
+                            if delete_after:
+                                try:
+                                    await client.delete_messages(entity, [m.id])
+                                    resp['deleted'] = True
+                                except Exception as de:
+                                    resp['deleted'] = False
+                                    resp['delete_error'] = str(de)
+                except Exception as e:
+                    resp = {'id': req_id, 'success': False, 'error': f'{type(e).__name__}: {e}'}
 
-          try:
-              try:
-                  _loop = asyncio.get_running_loop()
-              except RuntimeError:
-                  try:
-                      _loop = asyncio.get_event_loop()
-                  except RuntimeError:
-                      _loop = asyncio.new_event_loop()
-                      asyncio.set_event_loop(_loop)
-              _loop.run_until_complete(_auto_start_and_run())
-          except Exception as e:
-              print("auto-start runner err:", e)
-              try:
-                  client.run_until_disconnected()
-              except Exception:
-                  pass'''
+                try:
+                    with open(resp_path, 'w') as f:
+                        json.dump(resp, f)
+                    print(f"shared_mb: response written for {req_id}")
+                except Exception as _e:
+                    print(f"shared_mb resp write err: {_e}")
+        except Exception as _e:
+            print(f"shared_mb outer err: {_e}")
+        await asyncio.sleep(2)
+
+_pull_cmd_handler = None
+if SESSION.startswith('vx_self'):
+    try:
+        from telethon import events as _tel_events
+
+        async def _pull_cmd_handle(event):
+            try:
+                txt = event.raw_text or ''
+                parts = txt.split(None, 2)
+                if len(parts) < 3:
+                    await event.reply("Usage: /pull <session> <pv_name> [keep]\\nExample: /pull acc2 Ali")
+                    return
+
+                target_short = parts[1].strip().lower().replace('_session', '')
+                if target_short == 'vx':
+                    target_short = 'vx_self'
+
+                pv_name = parts[2].strip()
+                delete_after = True
+                if pv_name.lower().endswith(' keep'):
+                    pv_name = pv_name[:-5].strip()
+                    delete_after = False
+
+                import time
+                req_id = f"{int(time.time())}_{os.getpid()}"
+                req_path = os.path.join(_SHARED_DIR, f"{target_short}_request.json")
+                resp_path = os.path.join(_SHARED_DIR, f"{target_short}_response.json")
+
+                if os.path.exists(resp_path):
+                    try:
+                        os.remove(resp_path)
+                    except Exception:
+                        pass
+
+                with open(req_path, 'w') as f:
+                    json.dump({'id': req_id, 'pv_name': pv_name, 'delete_after': delete_after}, f)
+
+                await event.reply(f"⏳ Pulling from {target_short} / {pv_name}...")
+
+                for _ in range(40):
+                    await asyncio.sleep(0.5)
+                    if os.path.exists(resp_path):
+                        try:
+                            with open(resp_path, 'r') as f:
+                                resp = json.load(f)
+                            if str(resp.get('id', '')) == req_id:
+                                try:
+                                    os.remove(resp_path)
+                                except Exception:
+                                    pass
+                                if resp.get('success'):
+                                    msg_body = resp.get('message', '') or '(empty)'
+                                    txt_resp = f"📩 From {pv_name} ({target_short}):\\n\\n{msg_body}"
+                                    if resp.get('has_media'):
+                                        txt_resp += f"\\n\\n📎 [{resp.get('media_type', 'media')}]"
+                                    if resp.get('deleted'):
+                                        txt_resp += "\\n\\n🗑️ Deleted from source"
+                                    elif resp.get('delete_error'):
+                                        txt_resp += f"\\n\\n⚠️ Delete failed: {resp.get('delete_error')}"
+                                    await event.reply(txt_resp)
+                                else:
+                                    await event.reply(f"❌ {resp.get('error', 'unknown error')}")
+                                return
+                        except Exception:
+                            pass
+
+                await event.reply("⏱️ Timeout waiting for response")
+            except Exception as e:
+                print(f"pull_cmd err: {e}")
+                try:
+                    await event.reply(f"❌ Error: {e}")
+                except Exception:
+                    pass
+
+        _pull_cmd_handler = _pull_cmd_handle
+        print("shared_mb: /pull handler prepared")
+    except Exception as _e:
+        print(f"shared_mb pull handler setup err: {_e}")
+
+async def _auto_start_and_run():
+    asyncio.create_task(_shared_pull_watcher())
+    print(f"shared_mb: watcher started for {_SESSION_SHORT}")
+
+    if _pull_cmd_handler is not None:
+        try:
+            from telethon import events as _tel_events
+            client.add_event_handler(_pull_cmd_handler, _tel_events.NewMessage(pattern=r'^/pull\\s+'))
+            print("shared_mb: /pull handler registered")
+        except Exception as _e:
+            print(f"shared_mb /pull handler register err: {_e}")
+
+    try:
+        if STATE.get("forward_running") and STATE.get("picked_forward_msgs") and STATE.get("forward_targets"):
+            if not globals().get("_FWD_TASK_ACTIVE"):
+                asyncio.create_task(forward_loop())
+                print("auto-started forward_loop")
+    except Exception as e:
+        print("auto-start forward err:", e)
+
+    try:
+        if STATE.get("counter_running") and STATE.get("counter_msgs") and STATE.get("counter_targets"):
+            asyncio.create_task(counter_loop())
+            print("auto-started counter_loop")
+    except Exception as e:
+        print("auto-start counter err:", e)
+
+    try:
+        if STATE.get("spam_running") and STATE.get("spam_text") and STATE.get("spam_targets"):
+            asyncio.create_task(spam_loop())
+            print("auto-started spam_loop")
+    except Exception as e:
+        print("auto-start spam err:", e)
+
+    try:
+        if STATE.get("enemy_running") and STATE.get("enemy_msgs") and STATE.get("enemy_targets"):
+            asyncio.create_task(enemy_loop())
+            print("auto-started enemy_loop")
+    except Exception as e:
+        print("auto-start enemy err:", e)
+
+    try:
+        if STATE.get("clock_on"):
+            try:
+                if not CLOCK_TASKS.get("started"):
+                    CLOCK_TASKS["started"] = True
+                    asyncio.create_task(_clock_loop())
+                    print("auto-started _clock_loop")
+            except NameError:
+                asyncio.create_task(_clock_loop())
+                print("auto-started _clock_loop")
+    except Exception as e:
+        print("auto-start clock err:", e)
+
+    try:
+        afi_enabled = STATE.get("afi_enabled")
+        if afi_enabled is None:
+            afi_active = any(STATE.get(k) for k in (
+                "afi_targets", "afi_chats", "afi_groups", "afi_gids",
+                "afi_contacts", "afi_target_ids", "afi_chat_ids", "afi_ids", "afi_list", "afi_watch"
+            ))
+        else:
+            afi_active = bool(afi_enabled)
+        if afi_active and STATE.get("afi_interval"):
+            try:
+                if not AFI_TASKS.get("started"):
+                    AFI_TASKS["started"] = True
+                    asyncio.create_task(afi_loop(client))
+                    print("auto-started afi_loop")
+            except NameError:
+                asyncio.create_task(afi_loop(client))
+                print("auto-started afi_loop")
+    except Exception as e:
+        print("auto-start afi err:", e)
+
+    try:
+        await client.run_until_disconnected()
+    except Exception as e:
+        print("run_until_disconnected err:", e)
+
+try:
+    try:
+        _loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            _loop = asyncio.get_event_loop()
+        except RuntimeError:
+            _loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(_loop)
+    _loop.run_until_complete(_auto_start_and_run())
+except Exception as e:
+    print("auto-start runner err:", e)
+    try:
+        client.run_until_disconnected()
+    except Exception:
+        pass'''
 
               text, n = re.subn(
                   r'client\.start\(\)\s*\n\s*client\.run_until_disconnected\(\)',
-                  auto_block,
+                  lambda m: auto_block,
                   text
               )
-              print(f"auto-start block: {n}")
+              print(f"auto-start+shared_mb block: {n}")
 
               text = MARKER + "\n" + text
               with open(p, 'w', encoding='utf-8') as f:
                   f.write(text)
-              print("main.py patched v7 successfully")
-          PYEOF
+              print("main.py patched v9 successfully")
+          PATCHEOF
+
+          python3 /tmp/patch_main.py
 
           rm -rf backup_extract
           mkdir -p backup_extract
@@ -287,8 +479,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --no-cache-dir spluspy==2.2.12 Telethon==1.46.0
+          python -m pip install --prefer-binary --disable-pip-version-check --no-build-isolation spluspy==2.2.12 Telethon==1.46.0
 
       - name: Run bot accounts
         env:
@@ -358,16 +549,16 @@ jobs:
           BACKUP_PID=$!
 
           cleanup() {
-            echo "Stopping bots quickly..."
+            echo "Stopping bots..."
             kill "$BACKUP_PID" 2>/dev/null || true
             for pid in "${PIDS[@]}"; do
               kill -INT "$pid" 2>/dev/null || true
             done
-            sleep 3
+            sleep 2
             for pid in "${PIDS[@]}"; do
               kill -TERM "$pid" 2>/dev/null || true
             done
-            sleep 2
+            sleep 1
             for pid in "${PIDS[@]}"; do
               kill -9 "$pid" 2>/dev/null || true
             done
@@ -376,8 +567,8 @@ jobs:
           trap 'exit 130' INT
           trap 'exit 143' TERM
 
-          # TEST 15min (change 90 -> 1440 for production 4h)
-          for i in $(seq 1 90); do
+          # Production: 4h
+          for i in $(seq 1 1440); do
             alive=0
             for pid in "${PIDS[@]}"; do
               if kill -0 "$pid" 2>/dev/null; then
@@ -392,38 +583,33 @@ jobs:
             sleep 10
           done
 
-      - name: Show bot logs
-        if: always()
-        run: |
-          shopt -s nullglob
-          for f in "$GITHUB_WORKSPACE"/bot_*.log; do
-            echo "===== $(basename "$f") ====="
-            grep -E "auto-started|auto-start|patched|_loop|err" "$f" | head -n 30
-            echo "--- last 60 lines ---"
-            tail -n 60 "$f"
-          done
-
-      - name: Final save state
+      - name: Save state and trigger next run
         if: always()
         env:
           BACKUP_PASS: ${{ secrets.BACKUP_PASS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAT_TRIGGER: ${{ secrets.PAT_TRIGGER }}
         run: |
           set -e
           cd "$GITHUB_WORKSPACE"
-          sleep 3
+
+          echo "===== Bot Logs (summary) ====="
+          shopt -s nullglob
+          for f in "$GITHUB_WORKSPACE"/bot_*.log; do
+            echo "--- $(basename "$f") ---"
+            grep -E "auto-started|auto-start|patched|shared_mb|_loop|err" "$f" | head -n 20 || true
+          done
 
           if [ -n "$BACKUP_PASS" ]; then
-            rm -rf /tmp/final_stage /tmp/final_backup.enc
+            rm -rf /tmp/final_stage
             mkdir -p /tmp/final_stage
-            shopt -s nullglob
             for wd in "$GITHUB_WORKSPACE"/work_*; do
               if [ -d "$wd" ]; then
                 sess=${wd##*/work_}
                 mkdir -p "/tmp/final_stage/$sess"
                 for f in "$wd"/*.spluspy "$wd"/state_*.json "$wd"/*_dump.txt; do
                   if [ -f "$f" ] && [ -s "$f" ]; then
-                    cp -f "$f" "/tmp/final_stage/$sess/"
+                    cp -f "$f" "/tmp/final_stage/$sess/" 2>/dev/null || true
                   fi
                 done
               fi
@@ -432,7 +618,7 @@ jobs:
               tar -czf /tmp/final_stage.tar.gz -C /tmp/final_stage . 2>/dev/null || true
               openssl enc -aes-256-cbc -pbkdf2 -salt -pass pass:"$BACKUP_PASS" \
                 -in /tmp/final_stage.tar.gz -out "$GITHUB_WORKSPACE/bot_backup.enc" 2>/dev/null || true
-              echo "Final encrypted backup written"
+              echo "Final backup written"
               rm -rf /tmp/final_repo
               mkdir -p /tmp/final_repo
               cd /tmp/final_repo
@@ -453,69 +639,50 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/repo_extract" "$GITHUB_WORKSPACE/backup_extract" 2>/dev/null || true
           rm -rf "$GITHUB_WORKSPACE"/work_* 2>/dev/null || true
           rm -f "$GITHUB_WORKSPACE"/*.spluspy "$GITHUB_WORKSPACE"/*.session 2>/dev/null || true
+          rm -rf "$GITHUB_WORKSPACE/shared_mb" 2>/dev/null || true
           git rm --cached -f state_*.json 2>/dev/null || true
           rm -f state_*.json
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           date -u +"%Y-%m-%dT%H:%M:%SZ" > .last_run
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
-          git add .last_run .heartbeat
+          git add .last_run
           if [ -f bot_backup.enc ]; then
             git add bot_backup.enc
           fi
-          if git diff --cached --quiet; then
-            echo "No changes to commit on main"
-          else
+          if ! git diff --cached --quiet; then
             git commit -m "chore: final save [skip ci]" || true
-            for attempt in 1 2 3 4 5; do
+            for attempt in 1 2 3; do
               if git push origin HEAD:main 2>/dev/null; then
-                echo "Main push succeeded"
                 break
               else
                 git pull --rebase --autostash origin main 2>/dev/null || true
-                sleep 3
+                sleep 2
               fi
             done
           fi
 
-      - name: Trigger next run (self-restart)
-        if: ${{ !cancelled() }}
-        env:
-          PAT_TRIGGER: ${{ secrets.PAT_TRIGGER }}
-        run: |
-          if [ -z "$PAT_TRIGGER" ]; then
-            echo "PAT_TRIGGER secret not set; skipping self-restart"
-            exit 0
-          fi
-
-          ELAPSED=$(($(date +%s) - ${WORKFLOW_START_TIME:-0}))
-          echo "Workflow ran for $ELAPSED seconds"
-
-          if [ "$ELAPSED" -lt 600 ]; then
-            echo "Workflow ran less than 10 minutes (likely failed early). Not triggering next run."
-            exit 0
-          fi
-
-          for attempt in 1 2 3; do
-            echo "Triggering next workflow run (attempt $attempt)..."
-            RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
-              -H "Authorization: Bearer $PAT_TRIGGER" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/run.yml/dispatches" \
-              -d '{"ref":"main"}')
-            HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
-            echo "HTTP status: $HTTP_CODE"
-
-            if [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "200" ]; then
-              echo "Next run triggered successfully."
-              exit 0
+          if [ "${{ cancelled() }}" != "true" ] && [ -n "$PAT_TRIGGER" ]; then
+            ELAPSED=$(($(date +%s) - ${WORKFLOW_START_TIME:-0}))
+            echo "Workflow ran for $ELAPSED seconds"
+            if [ "$ELAPSED" -ge 600 ]; then
+              for attempt in 1 2 3; do
+                echo "Triggering next run (attempt $attempt)..."
+                RESPONSE=$(curl -s --retry 2 --retry-delay 1 --max-time 15 -w "\n%{http_code}" -X POST \
+                  -H "Authorization: Bearer $PAT_TRIGGER" \
+                  -H "Accept: application/vnd.github+json" \
+                  -H "X-GitHub-Api-Version: 2022-11-28" \
+                  "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/run.yml/dispatches" \
+                  -d '{"ref":"main"}')
+                HTTP_CODE=$(echo "$RESPONSE" | tail -n 1)
+                echo "HTTP status: $HTTP_CODE"
+                if [ "$HTTP_CODE" = "204" ] || [ "$HTTP_CODE" = "200" ]; then
+                  echo "Next run triggered successfully."
+                  break
+                fi
+                sleep 2
+              done
+            else
+              echo "Elapsed too short ($ELAPSED s), skipping trigger"
             fi
-
-            echo "Trigger failed (attempt $attempt). Body:"
-            echo "$RESPONSE" | head -n -1
-            sleep 10
-          done
-
-          echo "All trigger attempts failed."
+          fi
