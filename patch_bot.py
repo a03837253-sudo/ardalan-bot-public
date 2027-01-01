@@ -5,7 +5,7 @@ p = os.path.join(os.environ['BOT_SRC_DIR'], 'main.py')
 with open(p, 'r', encoding='utf-8') as f:
     text = f.read()
 
-MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v12_SAFE"
+MARKER = "# _ALL_LOOPS_PERSIST_PATCH_v12"
 if MARKER in text:
     print("main.py already patched v12, skipping")
 else:
@@ -37,23 +37,15 @@ else:
                 count += 1
         return '\n'.join(out), count
 
-    text, n = inject_after(
-        text,
-        'elif text == "/afi":',
-        ['STATE["afi_enabled"] = True', 'save_state()']
-    )
+    text, n = inject_after(text, 'elif text == "/afi":', ['STATE["afi_enabled"] = True', 'save_state()'])
     print("/afi handler patch:", n)
 
-    text, n = inject_after(
-        text,
-        'elif text in ("/afioff", "/afiof", "/afistop", "/afi off"):',
-        ['STATE["afi_enabled"] = False', 'save_state()']
-    )
+    text, n = inject_after(text, 'elif text in ("/afioff", "/afiof", "/afistop", "/afi off"):', ['STATE["afi_enabled"] = False', 'save_state()'])
     print("/afioff handler patch:", n)
 
     auto_block = '''client.start()
 
-# ===== SHARED MB & AUTO START (v12 SAFE) =====
+# ===== SHARED MB & AUTO START (v12) =====
 import os as _os, json as _json, time as _time
 _SHARED_DIR = _os.path.join(_os.environ.get("GITHUB_WORKSPACE", "/tmp"), "shared_mb")
 try:
